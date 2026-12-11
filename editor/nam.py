@@ -11,12 +11,19 @@ ist eine eigene Seite an Stelle der Hauptansicht (ui.Page wie der Setlist-Manage
 
 NAMBrowser ist die Modellauswahl eines NAM-Blocks (Parameterzeile "Model"); mit der Einstellung
 "audition" setzt ein Klick das Modell sofort und die Auswahl bleibt zum Durchprobieren offen.
+
+Rechts in der NAM-Seite liegt der TONE3000-Browser (tone3000.py): Suche im oeffentlichen
+Katalog, Bild/Name, "Listen" (oeffnet den offiziellen Preview-Player im Browser) und
+"Download", das die Datei in den System-Temp laedt und direkt auf das Geraet legt; danach
+wird die Temp-Datei geloescht.
 """
 import os, tkinter as tk
 from tkinter import ttk, filedialog
 
 import live as L
+import tone3000 as T3K
 import ui as U
+from tone3000panel import Tone3000Panel
 from ui import PANEL, CARD, ACCENT, ACCENT_TXT, TEXT, MUTED, DIM, px
 from ui import FONT_SMALL
 from ui import messagebox
@@ -39,10 +46,12 @@ class NAMPage(U.Page):
         self.closed = False
         self.changed = False          # Dateien geaendert -> Neustart der Geraete-App noetig
         self.loading = None           # ui.Loading, solange die Liste noch vom Geraet kommt (data=None)
+        self.t3k = None               # Tone3000Panel rechts (wird in build() angelegt)
+        self._tmp_files = []          # Temp-Dateien der TONE3000-Downloads (bis Upload/Seite zu)
         if data is None:              # sofort offen, die Liste kommt mit loaded()
             self.nam, self.models, self.usage = {}, [], {}
             self.build()
-            self.loading = U.Loading(self.body, "Loading NAM models …")
+            self.loading = U.Loading(self.left, "Loading NAM models …")
         else:
             self.set_data(data, build=True)
         self.bind_keys()
@@ -69,12 +78,24 @@ class NAMPage(U.Page):
         if self.closed:
             return
         self.closed = True
+        if self.t3k is not None:
+            self.t3k.close()
+            self.t3k = None
+        if not self.ed._job:   # waehrend eines Uploads raeumt apply() die Temp-Datei selbst ab
+            self._cleanup(list(self._tmp_files))
         self.ed.nam_dialog_done(self)
         super().close(result)
 
     # ---------------- Aufbau ----------------
     def build(self):
-        b = self.body
+        T3K.clean_stale()
+        outer = self.body
+        rp = U.Panel(outer, width=px(370))
+        rp.pack(side="right", fill="y", padx=(px(10), 0))
+        self.t3k = Tone3000Panel(rp.inner, self, "nam")
+        self.t3k.pack(fill="both", expand=True)
+        b = self.left = tk.Frame(outer, bg=PANEL)
+        b.pack(side="left", fill="both", expand=True)
         self.lbl_info = tk.Label(b, text="", bg=PANEL, fg=MUTED, font=FONT_SMALL, anchor="w")
         self.lbl_info.pack(fill="x", pady=(0, px(6)))
         head = tk.Frame(b, bg=PANEL)
@@ -199,13 +220,27 @@ class NAMPage(U.Page):
                                         "restarted when you close this page (about 15 s).")
 
     # ---------------- Aenderungen ----------------
-    def apply(self, final, text, delete=(), replace=None, select=None, done_text=None):
-        """final: [(Quelle, Name)] in neuer Reihenfolge -> live.nam_apply, danach alles neu lesen."""
+    def _cleanup(self, paths):
+        """Temp-Dateien der TONE3000-Downloads loeschen (nach Upload, Abbruch oder beim Schliessen)."""
+        for p in list(paths or ()):
+            try:
+                self._tmp_files.remove(p)
+            except ValueError:
+                pass
+            T3K.drop_temp(p)
+
+    def apply(self, final, text, delete=(), replace=None, select=None, done_text=None, cleanup=(), on_done=None):
+        """final: [(Quelle, Name)] in neuer Reihenfolge -> live.nam_apply, danach alles neu lesen.
+        cleanup: Temp-Dateien, die nach dem Auftrag (auch bei Fehler/Abbruch) geloescht werden.
+        on_done(ok, err): Rueckmeldung fuer den Aufrufer; err None = abgebrochen."""
         old = [m["file"] for m in self.models]
         nam = self.nam
         if not self.ed.session or self.ed._job:
             self.ed.status.set("Please wait, the device is still busy.")
-            return
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, "The device is still busy.")
+            return False
         # ab hier kann sich der Ordner aendern (auch bei einem Fehler mittendrin) -> Neustart beim Schliessen
         self.mark_changed()
         screen = U.ProgressOverlay(self.ed, text.rstrip(" …"), "Preparing …",
@@ -226,21 +261,39 @@ class NAMPage(U.Page):
 
         def after(data, err):
             err = err or (data or {}).get("err")
-            if data:
-                self.ed.lrig.nam_models = data["models"]
-                if self.winfo_exists():
-                    sel = [m["file"] for m in data["models"] if m["name"] in (select or [])]
-                    self.set_data(data, select=sel)
-            if err:
-                screen.finish(False, "That did not work", err)
-                return
-            r = data["res"]["remapped"]
-            extra = "%d rig(s)/preset(s) updated so they keep their model." % r if r else ""
-            self.ed.status.set((done_text or "NAM models updated.") + ("  " + extra if extra else ""))
-            screen.finish(True, (done_text or "NAM models updated").rstrip("."),
-                          "The device app restarts when you close the NAM page, so the mod loads the models.",
-                          extra or None)
-        self.ed.run_job(job, after, text)
+            try:
+                if data:
+                    self.ed.lrig.nam_models = data["models"]
+                    if self.winfo_exists():
+                        sel = [m["file"] for m in data["models"] if m["name"] in (select or [])]
+                        self.set_data(data, select=sel)
+                if err:
+                    screen.finish(False, "That did not work", err)
+                    if on_done:
+                        on_done(False, err)
+                    return
+                if not data:
+                    screen.finish(False, "That did not work", "The device did not return a result.")
+                    if on_done:
+                        on_done(False, "The device did not return a result.")
+                    return
+                r = data["res"]["remapped"]
+                extra = "%d rig(s)/preset(s) updated so they keep their model." % r if r else ""
+                self.ed.status.set((done_text or "NAM models updated.") + ("  " + extra if extra else ""))
+                screen.finish(True, (done_text or "NAM models updated").rstrip("."),
+                              "The device app restarts when you close the NAM page, so the mod loads the models.",
+                              extra or None)
+                if on_done:
+                    on_done(True, None)
+            finally:
+                self._cleanup(cleanup)
+        if not self.ed.run_job(job, after, text):
+            screen.finish(False, "That did not work", "The device is still busy.")
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, "The device is still busy.")
+            return False
+        return True
 
     def reload(self):
         nam = self.nam
@@ -259,42 +312,60 @@ class NAMPage(U.Page):
     def upload(self):
         paths = filedialog.askopenfilenames(parent=self, title="Upload NAM models",
                                             filetypes=[("NAM models", "*.nam"), ("All files", "*.*")])
-        if not paths:
-            return
+        if paths:
+            self.upload_paths(paths)
+
+    def upload_paths(self, paths, cleanup=(), names=None, on_done=None):
+        """Dateien in die NAM-Liste aufnehmen (Dialog oder TONE3000-Download).
+        names: {Pfad: Anzeigename} fuer Downloads mit eigenem Temp-Dateinamen."""
         final = self.current()
-        names = {n.lower(): fn for fn, n in final}
+        known = {n.lower(): fn for fn, n in final}
         replace, added = {}, []
         for p in paths:
-            name = L.nam_base(os.path.basename(p)).strip()
+            name = ((names or {}).get(p) or L.nam_base(os.path.basename(p))).strip()
+            label = (names or {}).get(p) or os.path.basename(p)
             err = L.check_nam_name(name)
             if err:
-                messagebox.showwarning(self.title(), "%s: %s" % (os.path.basename(p), err), parent=self)
+                messagebox.showwarning(self.title(), "%s: %s" % (label, err), parent=self)
                 continue
             try:
                 with open(p, "rb") as f:
-                    L.check_nam_data(f.read(), os.path.basename(p))
+                    L.check_nam_data(f.read(), label)
             except (OSError, L.LiveError) as e:
                 messagebox.showwarning(self.title(), str(e), parent=self)
                 continue
-            if name.lower() in names:
+            if name.lower() in known:
                 if not messagebox.askyesno(self.title(), "“%s” is already on the device. Replace its file?\n"
                                            "(Its position and the rigs that use it stay.)" % name, parent=self):
                     continue
-                replace[names[name.lower()]] = p
+                replace[known[name.lower()]] = p
             elif name.lower() in {n.lower() for n in added}:
                 continue
             else:
                 final.append((p, name))
                 added.append(name)
         if not added and not replace:
-            return
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, None)   # abgebrochen
+            return False
         if len(final) > L.NAM_STEPS:
             messagebox.showwarning(self.title(), "At most %d models are reachable with the Drive knob (0–100 %%)."
                                    % L.NAM_STEPS, parent=self)
-            return
-        self.apply(final, "Uploading NAM models …", replace=replace, select=added or None,
-                   done_text="%d model(s) uploaded%s." % (len(added) + len(replace),
-                                                           ", %d replaced" % len(replace) if replace else ""))
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, "At most %d models are reachable." % L.NAM_STEPS)
+            return False
+        try:
+            return self.apply(final, "Uploading NAM models …", replace=replace, select=added or None,
+                              done_text="%d model(s) uploaded%s." % (len(added) + len(replace),
+                                                                     ", %d replaced" % len(replace) if replace else ""),
+                              cleanup=cleanup, on_done=on_done)
+        except Exception as e:
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, str(e))
+            raise
 
     def move(self, d):
         sel = self.selected()

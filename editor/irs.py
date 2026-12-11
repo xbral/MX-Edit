@@ -20,7 +20,9 @@ import os, tkinter as tk
 from tkinter import ttk, filedialog
 
 import live as L
+import tone3000 as T3K
 import ui as U
+from tone3000panel import Tone3000Panel
 from ui import PANEL, CARD, ACCENT, ACCENT_TXT, TEXT, MUTED, px
 from ui import FONT, FONT_SMALL
 from ui import messagebox   # Meldungen als Overlay im Stil der Oberflaeche
@@ -51,6 +53,8 @@ class _IRView:
         self.filter.trace_add("write", lambda *_: self.fill_files())
         self.folder = None
         self.loading = None           # ui.Loading, solange irs noch vom Geraet kommt (irs=None)
+        self.t3k = None               # Tone3000Panel rechts (nur die IR-Seite)
+        self._tmp_files = []          # Temp-Dateien der TONE3000-Downloads
         if irs is None:
             self.irs = {"folders": [], "files": {}}
         self.build()
@@ -59,7 +63,7 @@ class _IRView:
             self.var_folder.set(d)
             self.var_name.set(n)
         if irs is None:
-            self.loading = U.Loading(self.body, "Loading IRs …")
+            self.loading = U.Loading(getattr(self, "left", self.body), "Loading IRs …")
             self.lbl_info.configure(text="")
         else:
             self.fill_folders(d if d in self.irs["folders"] else None, n)
@@ -96,12 +100,26 @@ class _IRView:
         if self.closed:
             return
         self.closed = True
+        if self.t3k is not None:
+            self.t3k.close()
+            self.t3k = None
+        if not self.ed._job:   # waehrend eines Uploads raeumt device_job die Temp-Datei selbst ab
+            self._cleanup(list(self._tmp_files))
         self.ed.ir_dialog_done(self)
         super().close(result)
 
+    def _cleanup(self, paths):
+        """Temp-Dateien der TONE3000-Downloads loeschen (nach Upload, Abbruch oder beim Schliessen)."""
+        for p in list(paths or ()):
+            try:
+                self._tmp_files.remove(p)
+            except ValueError:
+                pass
+            T3K.drop_temp(p)
+
     # ---------------- Aufbau ----------------
-    def build(self):
-        b = self.body
+    def build(self, body=None):
+        b = body or self.body
         self.lbl_info = tk.Label(b, text="", bg=PANEL, fg=MUTED, font=FONT_SMALL, anchor="w")
         self.lbl_info.pack(fill="x", pady=(0, px(6)))
         mid = tk.Frame(b, bg=PANEL)
@@ -302,16 +320,20 @@ class _IRView:
         self.close()
 
     # ---------------- Verwalten ----------------
-    def device_job(self, fn, done, text, screen=None):
+    def device_job(self, fn, done, text, screen=None, cleanup=(), on_done=None):
         """Geraeteaktion ueber den Editor, die Dateien aendert, und im selben Auftrag danach die Liste
         neu lesen (als zweiter Auftrag lief das Lesen oft noch, wenn der Dialog geschlossen wurde -
         dann lehnte der Editor den Neustart ab). changed gilt ab dem Start: auch ein abgebrochener
-        Auftrag kann schon Dateien geaendert haben. screen: ProgressOverlay, zeigt das Ergebnis."""
+        Auftrag kann schon Dateien geaendert haben. screen: ProgressOverlay, zeigt das Ergebnis.
+        cleanup: Temp-Dateien, die danach (auch bei Fehler) geloescht werden; on_done(ok, err)."""
         if not self.ed.session or self.ed._job:
             if screen:
                 screen.close()
             self.ed.status.set("Please wait, the device is still busy.")
-            return
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, "The device is still busy.")
+            return False
         self.mark_changed()
 
         def job(br):
@@ -326,16 +348,34 @@ class _IRView:
 
         def after(data, err):
             err = err or (data or {}).get("err")
-            if data and data.get("irs") and self.winfo_exists():
-                self.set_irs(data["irs"], self.var_folder.get(), self.var_name.get())
-            if err:
-                if screen:
-                    screen.finish(False, "That did not work", err)
+            try:
+                if not data and not err:
+                    err = "The device did not return a result."
+                if data and data.get("irs") and self.winfo_exists():
+                    self.set_irs(data["irs"], self.var_folder.get(), self.var_name.get())
+                if err:
+                    if screen:
+                        screen.finish(False, "That did not work", err)
+                    else:
+                        messagebox.showwarning(self.title(), err, parent=self)
+                    if on_done:
+                        on_done(False, err)
                 else:
-                    messagebox.showwarning(self.title(), err, parent=self)
-            else:
-                done(data["res"])
-        self.ed.run_job(job, after, text)
+                    done(data["res"])
+                    if on_done:
+                        on_done(True, None)
+            finally:
+                self._cleanup(cleanup)
+        started = self.ed.run_job(job, after, text)
+        if started is False:
+            if screen:
+                screen.close()
+            self.ed.status.set("Please wait, the device is still busy.")
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, "The device is still busy.")
+            return False
+        return True
 
     def upload(self):
         folder = self.folder
@@ -344,15 +384,47 @@ class _IRView:
             return
         paths = filedialog.askopenfilenames(parent=self, title="Upload IR files to “%s”" % folder,
                                             filetypes=[("Impulse Responses", "*.wav *.mp3"), ("All files", "*.*")])
-        if not paths:
-            return
+        if paths:
+            self.upload_paths(paths)
+
+    def upload_paths(self, paths, folder=None, cleanup=(), names=None, on_done=None):
+        """Dateien in die IR-Pasta aufnehmen (Dialog oder TONE3000-Download).
+        names: {Pfad: Anzeigename} fuer Downloads mit eigenem Temp-Dateinamen."""
+        folder = folder or self.folder
+        if not folder or folder == L.IR_ROOT:
+            msg = "Please choose a folder on the left first (or create one)."
+            messagebox.showinfo(self.title(), msg, parent=self)
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, msg)
+            return False
         taken = {n.lower() for n, _ in self.irs["files"].get(folder, [])}
         jobs = []
         for p in paths:
-            name = os.path.splitext(os.path.basename(p))[0].strip()
+            name = ((names or {}).get(p) or os.path.splitext(os.path.basename(p))[0]).strip()
+            label = (names or {}).get(p) or os.path.basename(p)
             err = L.check_ir_name(name)
             if err:
-                messagebox.showwarning(self.title(), "%s: %s" % (os.path.basename(p), err), parent=self)
+                messagebox.showwarning(self.title(), "%s: %s" % (label, err), parent=self)
+                continue
+            ext = os.path.splitext(p)[1].lower()
+            if ext not in L.IR_EXT:
+                messagebox.showwarning(self.title(), "Only .wav or .mp3 files: %s" % label, parent=self)
+                continue
+            try:
+                size = os.path.getsize(p)
+                if size > L.IR_MAX_KB * 1024:
+                    messagebox.showwarning(self.title(), "%s is too large (%d KB, at most %d KB)."
+                                           % (label, size // 1024, L.IR_MAX_KB), parent=self)
+                    continue
+                if ext == ".wav":
+                    with open(p, "rb") as f:
+                        data = f.read()
+                    if L.wav_info(data) is None:
+                        messagebox.showwarning(self.title(), "%s is not a WAV file." % label, parent=self)
+                        continue
+            except OSError as e:
+                messagebox.showwarning(self.title(), str(e), parent=self)
                 continue
             replace = False
             if name.lower() in taken:
@@ -361,7 +433,10 @@ class _IRView:
                 replace = True
             jobs.append((p, name, replace))
         if not jobs:
-            return
+            self._cleanup(cleanup)
+            if on_done:
+                on_done(False, None)
+            return False
         sizes = [os.path.getsize(p) if os.path.isfile(p) else 0 for p, _, _ in jobs]
         total = float(sum(sizes) or 1)
         many = "%d IR files" % len(jobs) if len(jobs) > 1 else "“%s”" % jobs[0][1]
@@ -386,7 +461,8 @@ class _IRView:
                           "The device app restarts when you close the IR %s, so the MX5 can use %s."
                           % ("page" if self.WHERE == "page" else "window", "them" if n > 1 else "it"))
         self.var_name.set(jobs[-1][1])
-        self.device_job(job, done, "Uploading IR files …", screen=screen)
+        return self.device_job(job, done, "Uploading IR files …", screen=screen,
+                               cleanup=cleanup, on_done=on_done)
 
     def new_folder(self):
         name = U.TextDialog(self, "New IR folder", "Folder name:", "",
@@ -503,3 +579,14 @@ class IRPage(_IRView, U.Page):
         self._title = "Impulse responses"
         U.Page.__init__(self, editor, self._title)
         self._init_view(editor, irs, None, None, manage, False)
+
+    def build(self):
+        T3K.clean_stale()
+        outer = self.body
+        rp = U.Panel(outer, width=px(370))
+        rp.pack(side="right", fill="y", padx=(px(10), 0))
+        self.t3k = Tone3000Panel(rp.inner, self, "ir")
+        self.t3k.pack(fill="both", expand=True)
+        left = self.left = tk.Frame(outer, bg=PANEL)
+        left.pack(side="left", fill="both", expand=True)
+        super().build(left)

@@ -2733,10 +2733,11 @@ class Editor(tk.Tk):
             self.session.get_many(paths, cb)
 
     def run_job(self, fn, on_done, text=None):
-        """Laengere Geraeteaktion im Hintergrund (Laden, Speichern, Rig-Liste)."""
+        """Laengere Geraeteaktion im Hintergrund (Laden, Speichern, Rig-Liste). Liefert True,
+        wenn der Auftrag gestartet wurde."""
         if self._job:
             self.status.set("Please wait, the device is still busy.")
-            return
+            return False
         self._job = True
         if text:
             self.status.set(text)
@@ -2750,6 +2751,7 @@ class Editor(tk.Tk):
             else:
                 on_done(res, None)
         self.session.run(fn, cb)
+        return True
 
     def live_reload(self, then=None):
         if not self.session:

@@ -30,7 +30,7 @@ Geraetefunktionen (am Geraet verifiziert):
   Tastendruck state 1, mindestens 30 ms halten, state 0, danach mindestens
               30 ms Pause - sonst wird ein Druck verschluckt oder doppelt gezaehlt.
 """
-import base64, collections, json, os, threading, time
+import base64, collections, json, os, sys, threading, time
 from bridge import BridgeError, NoReply, sh_quote, sql_lit
 from rigmodel import base_name
 
@@ -1744,17 +1744,37 @@ def restart_app(br, rig_id=None, setlist=None, progress=None, timeout=90, action
     keep_edits: ungespeicherte Aenderungen von rig_id ueberstehen den Neustart (stash_edits): das
     Rig wird mit dem Live-Stand geladen, die Zeile danach wieder auf den gespeicherten Stand gesetzt
     und das Rig als geaendert markiert (res['edits_kept']); geht das nicht, steht der Grund in
-    res['edits_lost']. progress(Text, Anteil 0..1 oder None)."""
+    res['edits_lost']. Auf Linux speichert der Editor das Rig vor dem Neustart normal am Geraet (der
+    ALSA-SysEx-Weg kann den Rig-Inhalt nicht als SQL schreiben); die Aenderungen bleiben erhalten.
+    progress(Text, Anteil 0..1 oder None)."""
     say = progress or (lambda t, f=None: None)
     stash, lost = None, None
+    saved_before_restart = False
     if keep_edits and rig_id:
-        say("Keeping your unsaved edits ...", 0.02)
-        try:
-            stash = stash_edits(br, rig_id)
-        except LiveError as e:
-            lost = str(e)
+        if sys.platform.startswith("linux"):
+            # Der SysEx-Weg nach ALSA fasst nur ~4 KB; ein Rig-Inhalt als SQLWRITE scheitert.
+            # Darum vor dem Neustart normal am Geraet speichern (kleine Tastenbefehle).
+            say("Checking unsaved edits ...", 0.02)
+            try:
+                if rig_status(br).get("dirty"):
+                    say("Saving the unsaved edits before the restart ...", 0.02)
+                    save_rig(br)
+                    saved_before_restart = True
+            except (LiveError, BridgeError) as e:
+                lost = "The unsaved edits could not be saved before the restart: %s" % e
+        else:
+            say("Keeping your unsaved edits ...", 0.02)
+            try:
+                stash = stash_edits(br, rig_id)
+            except LiveError as e:
+                lost = str(e)
+            except BridgeError as e:   # Geraet kurz beschaeftigt: Neustart trotzdem, Edits gehen verloren
+                lost = "The unsaved edits could not be kept: %s" % e
     say("Stopping the device app ...", 0.04)
-    board = br.get(BOARD)   # Ansicht am Geraet; nach dem Neustart landet es sonst in SetRig (2026-09-30)
+    try:
+        board = br.get(BOARD)   # Ansicht am Geraet; sonst landet es nach dem Neustart in SetRig (2026-09-30)
+    except BridgeError:
+        board = None
     start = time.time()
     br.action(action)
     end = start + timeout
@@ -1772,9 +1792,29 @@ def restart_app(br, rig_id=None, setlist=None, progress=None, timeout=90, action
                 raise LiveError("The device app is not reachable after the restart.")
             waiting()
             time.sleep(1)
+    # Die Bruecke antwortet schon, der Datenbankdienst braucht manchmal noch einen Moment.
+    # Ohne ihn schlagen read_rig_list/rig_status mit "Keine Antwort" fehl.
+    say("App is running again, waiting for the database ...", 0.6)
+    ready = False
+    while time.time() < end:
+        try:
+            br.request(0x08, "select 1", timeout=2.0)
+            ready = True
+            break
+        except BridgeError:
+            waiting()
+            time.sleep(0.5)
+    if not ready:
+        raise LiveError("The device app is not reachable after the restart.")
     say("App is running again, waiting for the dialog ...", 0.62)
     while time.time() < end:
-        b = br.get(BOARD).get("string") == "FreeText" and dialog_buttons(br)
+        try:
+            b = br.get(BOARD).get("string") == "FreeText" and dialog_buttons(br)
+        except BridgeError:
+            if time.time() > end:
+                raise
+            time.sleep(0.5)
+            continue
         if b and dialog_key(b, "yes") and dialog_key(b, "no"):
             press(br, FS % dialog_key(b, "no"))   # No = nichts wiederherstellen (MX5: FS2)
             for _ in range(20):
@@ -1786,9 +1826,18 @@ def restart_app(br, rig_id=None, setlist=None, progress=None, timeout=90, action
     time.sleep(SETTLE)
     if stash:   # der Live-Stand steht in der Zeile, bevor die Listen gelesen werden und das Rig laedt
         _set_rig_content(br, rig_id, stash["live"])
+    saved_ok = True
     try:
-        say("Reading the rig list ...", 0.72)
-        res = read_rig_list(br)
+        while True:
+            try:
+                say("Reading the rig list ...", 0.72)
+                res = read_rig_list(br)
+                break
+            except BridgeError as e:   # app gerade erst oben: kurze Aussetzer wiederholen
+                if time.time() > end or not transport_error(e):
+                    raise
+                say("Waiting for the device ...", 0.7)
+                time.sleep(1)
         if setlist and setlist != res["setlist"] and (setlist == ALL_RIGS or setlist in res["setlist_ids"]):
             say("Entering setlist %s ..." % setlist, 0.8)
             res = enter_setlist(br, res["setlists"], setlist, res["setlist_ids"], discard=True)
@@ -1798,8 +1847,12 @@ def restart_app(br, rig_id=None, setlist=None, progress=None, timeout=90, action
             res["status"] = load_rig(br, res["rows"], ids.index(rig_id), discard=True)
     finally:
         if stash:   # gespeicherter Stand zurueck in die Datenbank
-            _set_rig_content(br, rig_id, stash["saved"])
-    if stash:
+            try:
+                _set_rig_content(br, rig_id, stash["saved"])
+            except BridgeError as e:
+                saved_ok = False
+                lost = "The saved rig state could not be restored: %s" % e
+    if stash and saved_ok:
         if rig_status(br)["id"] == rig_id:
             say("Restoring your unsaved edits ...", 0.95)
             keep_changes(br)   # im Speicher steht der Live-Stand, gespeichert der alte -> geaendert
@@ -1807,9 +1860,14 @@ def restart_app(br, rig_id=None, setlist=None, progress=None, timeout=90, action
             res["edits_kept"] = True
         else:
             lost = "The rig was not loaded again after the restart."
+    if saved_before_restart:
+        res["edits_kept"] = True
     if lost:
         res["edits_lost"] = lost
-    restore_board(br, board)
+    try:
+        restore_board(br, board)
+    except BridgeError:
+        pass   # Ansicht wiederherstellen ist kosmetisch; der Neustart ist schon durch
     return res
 
 
